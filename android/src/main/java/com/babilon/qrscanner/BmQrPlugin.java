@@ -56,7 +56,7 @@ public class BmQrPlugin extends Plugin {
                     : "ru".equalsIgnoreCase(value)
                     ? "bmQr Activity было отменено"
                     : "bmQr Activity was cancelled";
-                call.reject(null);
+                call.reject("-1");
             }
         } else {
             Intent data = result.getData();
@@ -72,10 +72,10 @@ public class BmQrPlugin extends Plugin {
                 if (errorMessage != null) {
                     call.reject(errorMessage);
                 } else {
-                    call.reject(null);
+                    call.reject("-1");
                 }
             } else {
-                call.reject(null);
+                call.reject("-1");
             }
         }
     }
