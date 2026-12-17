@@ -79,6 +79,8 @@ final class QRViewController: UIViewController,
     private var captureSession: AVCaptureSession?
     private var previewLayer: AVCaptureVideoPreviewLayer?
     private var videoDevice: AVCaptureDevice?
+    // Все start/stop сессии идут через одну последовательную очередь, чтобы не было гонок.
+    private let sessionQueue = DispatchQueue(label: "com.babilon.qrscanner.session")
 
     var language: String = "ru"
     var fromGallery: String = "no"
@@ -91,19 +93,110 @@ final class QRViewController: UIViewController,
     private func notifyError(_ message: String) {
         guard !isDismissed else { return }
         isDismissed = true
+        releaseCamera()
         delegate?.didFailWithError(message: message)
     }
     
     private func notifyCancel() {
         guard !isDismissed else { return }
         isDismissed = true
+        releaseCamera()
         delegate?.didCancelQRCode()
     }
     
     private func notifySuccess(_ value: String) {
         guard !isDismissed else { return }
         isDismissed = true
+        releaseCamera()
         delegate?.didScanQRCode(value: value)
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        // На случай, если контроллер уничтожен в обход notify*.
+        if let session = captureSession {
+            sessionQueue.async {
+                if session.isRunning { session.stopRunning() }
+            }
+        }
+    }
+
+    // MARK: - Camera lifecycle
+
+    /// Запускает превью, если экран сканера виден и приложение активно.
+    private func startSession() {
+        guard !isDismissed,
+              let session = captureSession,
+              presentedViewController == nil,
+              UIApplication.shared.applicationState != .background else { return }
+        sessionQueue.async {
+            if !session.isRunning { session.startRunning() }
+        }
+    }
+
+    /// Временная остановка (сворачивание, открытие галереи). Сессия сохраняется для быстрого возобновления.
+    private func stopSession() {
+        turnOffTorch()
+        guard let session = captureSession else { return }
+        sessionQueue.async {
+            if session.isRunning { session.stopRunning() }
+        }
+    }
+
+    /// Полное освобождение камеры при уходе со сканера.
+    private func releaseCamera() {
+        turnOffTorch()
+        guard let session = captureSession else { return }
+        captureSession = nil
+        videoDevice = nil
+        previewLayer?.session = nil
+        sessionQueue.async {
+            if session.isRunning { session.stopRunning() }
+            session.beginConfiguration()
+            session.inputs.forEach { session.removeInput($0) }
+            session.outputs.forEach { session.removeOutput($0) }
+            session.commitConfiguration()
+        }
+    }
+
+    private func turnOffTorch() {
+        if let device = videoDevice, device.hasTorch, device.torchMode != .off {
+            do {
+                try device.lockForConfiguration()
+                device.torchMode = .off
+                device.unlockForConfiguration()
+            } catch {
+                print("Error turning off flash: \(error)")
+            }
+        }
+        if isFlashOn {
+            isFlashOn = false
+            flashButton?.setImage(UIImage(systemName: "bolt.slash.fill"), for: .normal)
+        }
+    }
+
+    private func observeAppLifecycle() {
+        let center = NotificationCenter.default
+        // Сворачивание / переключатель приложений / входящий звонок.
+        center.addObserver(self, selector: #selector(appWillResignActive),
+                           name: UIApplication.willResignActiveNotification, object: nil)
+        center.addObserver(self, selector: #selector(appDidEnterBackground),
+                           name: UIApplication.didEnterBackgroundNotification, object: nil)
+        center.addObserver(self, selector: #selector(appDidBecomeActive),
+                           name: UIApplication.didBecomeActiveNotification, object: nil)
+    }
+
+    @objc private func appWillResignActive() {
+        stopSession()
+    }
+
+    @objc private func appDidEnterBackground() {
+        stopSession()
+    }
+
+    @objc private func appDidBecomeActive() {
+        guard viewIfLoaded?.window != nil else { return }
+        startSession()
     }
     private var flashButton: UIButton!
     private var galleryButton: UIButton?
@@ -115,28 +208,23 @@ final class QRViewController: UIViewController,
         super.viewDidLoad()
         view.backgroundColor = .black
         setupUI()
+        observeAppLifecycle()
         checkCameraPermission()
     }
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
-        if captureSession?.isRunning == false {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.captureSession?.startRunning()
-            }
-        }
+        startSession()
     }
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if captureSession?.isRunning == true {
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.captureSession?.stopRunning()
-            }
-        }
-        
-        if !isDismissed && isBeingDismissed {
+        if !isDismissed && (isBeingDismissed || isMovingFromParent) {
             notifyCancel()
+        } else if isDismissed || isBeingDismissed {
+            releaseCamera()
+        } else {
+            stopSession()
         }
     }
 
@@ -235,6 +323,7 @@ final class QRViewController: UIViewController,
     }
 
     private func setupCaptureSession() {
+        guard !isDismissed, captureSession == nil else { return }
         let session = AVCaptureSession()
         session.sessionPreset = .high
         captureSession = session
@@ -306,9 +395,7 @@ final class QRViewController: UIViewController,
             view.bringSubviewToFront(galleryButton)
         }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.captureSession?.startRunning()
-        }
+        startSession()
     }
 
     private func addScanOverlay() {
@@ -350,19 +437,11 @@ final class QRViewController: UIViewController,
         guard let obj = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
               let value = obj.stringValue else { return }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.captureSession?.stopRunning()
-        }
-
-        DispatchQueue.main.async { [weak self] in
-            self?.notifySuccess(value)
-        }
+        // Делегат вызывается на main queue; notifySuccess освобождает камеру.
+        notifySuccess(value)
     }
 
     @objc private func didTapClose() {
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.captureSession?.stopRunning()
-        }
         notifyCancel()
     }
 
@@ -391,11 +470,17 @@ final class QRViewController: UIViewController,
         picker.delegate = self
         picker.sourceType = .photoLibrary
         picker.allowsEditing = false
+        // fullScreen: при закрытии галереи гарантированно вызывается viewWillAppear сканера.
+        picker.modalPresentationStyle = .fullScreen
+        // Камера не нужна, пока открыта галерея.
+        stopSession()
         present(picker, animated: true)
     }
 
     func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
-        picker.dismiss(animated: true)
+        picker.dismiss(animated: true) { [weak self] in
+            self?.startSession()
+        }
     }
 
     func imagePickerController(_ picker: UIImagePickerController,

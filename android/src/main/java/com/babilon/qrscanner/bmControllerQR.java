@@ -71,6 +71,8 @@ public class bmControllerQR extends AppCompatActivity implements DecoratedBarcod
     Context context;
     private String language = "ru";
     private boolean fromGalleryEnabled;
+    // Защита от повторной выдачи результата: decodeContinuous может сработать несколько раз.
+    private boolean resultDelivered = false;
 
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -147,6 +149,12 @@ public class bmControllerQR extends AppCompatActivity implements DecoratedBarcod
         barcodeScannerView.decodeContinuous(new BarcodeCallback() {
             @Override
             public void barcodeResult(BarcodeResult result) {
+                if (resultDelivered) {
+                    return;
+                }
+                resultDelivered = true;
+                // Сразу останавливаем камеру, не дожидаясь onPause/onDestroy.
+                releaseCamera();
                 String qrResult = result.getText();
                 Log.d("Scanned: ", qrResult);
                 Intent resultIntent = new Intent();
@@ -186,30 +194,65 @@ public class bmControllerQR extends AppCompatActivity implements DecoratedBarcod
     @Override
     protected void onResume() {
         super.onResume();
-        capture.onResume();
+        if (capture != null && !resultDelivered && !isFinishing()) {
+            capture.onResume();
+        }
+    }
+
+    // Уход с экрана сканера, сворачивание приложения, открытие галереи:
+    // камера освобождается полностью и снова открывается в onResume.
+    @Override
+    protected void onPause() {
+        releaseCamera();
+        super.onPause();
     }
 
     @Override
-    protected void onPause() {
-        super.onPause();
-        capture.onPause();
+    protected void onStop() {
+        // Подстраховка (например, multi-window, где onPause может не освободить камеру вовремя).
+        releaseCamera();
+        super.onStop();
     }
 
     @Override
     protected void onDestroy() {
+        if (capture != null) {
+            capture.onDestroy();
+        }
         super.onDestroy();
-        capture.onDestroy();
     }
 
     @Override
     protected void onSaveInstanceState(Bundle outState) {
         super.onSaveInstanceState(outState);
-        capture.onSaveInstanceState(outState);
+        if (capture != null) {
+            capture.onSaveInstanceState(outState);
+        }
+    }
+
+    private void releaseCamera() {
+        resetFlashState();
+        if (capture != null) {
+            // CaptureManager.onPause -> barcodeView.pauseAndWait(): закрывает CameraInstance синхронно.
+            capture.onPause();
+        } else if (barcodeScannerView != null) {
+            barcodeScannerView.pauseAndWait();
+        }
+    }
+
+    private void resetFlashState() {
+        if (!isFlashOn) {
+            return;
+        }
+        isFlashOn = false;
+        if (flash_btn != null) {
+            flash_btn.setImageResource(getApplication().getResources().getIdentifier("qrflash_off", "drawable", package_name));
+        }
     }
 
     @Override
     public boolean onKeyDown(int keyCode, KeyEvent event) {
-        return barcodeScannerView.onKeyDown(keyCode, event) || super.onKeyDown(keyCode, event);
+        return (barcodeScannerView != null && barcodeScannerView.onKeyDown(keyCode, event)) || super.onKeyDown(keyCode, event);
     }
 
     @Override
@@ -226,6 +269,9 @@ public class bmControllerQR extends AppCompatActivity implements DecoratedBarcod
     }
 
     public void switchFlashlight(View view) {
+        if (barcodeScannerView == null) {
+            return;
+        }
         if (!isFlashOn) {
             barcodeScannerView.setTorchOn();
             flash_btn.setImageResource(getApplication().getResources().getIdentifier("qrflash_on", "drawable", package_name));
